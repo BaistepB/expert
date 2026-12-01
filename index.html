@@ -11040,136 +11040,237 @@
                 setDistributionMap(null);
             };
 
-            /* ── Алгоритм распределения пробега с хронологической защитой топлива ── */
+            /* ── Алгоритм распределения пробега с динамическими границами, живым разбросом и балансом топлива ── */
             const generateDistribution = () => {
                 if (targetTotal <= 0) {
                     if (showToast) showToast('Недостающий пробег равен 0 км.', 'info');
                     return;
                 }
-                if (selectedKeys.length === 0) {
+                const N = selectedKeys.length;
+                if (N === 0) {
                     if (showToast) showToast('Выберите хотя бы один день для распределения пробега.', 'info');
                     return;
                 }
 
-                const lo = Math.max(1, Number(minKm) || 70);
-                const hi = Math.max(lo, Number(maxKm) || 160);
+                const totalKm = Math.round(targetTotal);
+                const avg = totalKm / N;
 
-                // Базовые случайные веса для выбранных дней
-                const randoms = selectedKeys.map(() => lo + Math.random() * (hi - lo));
-                const sumR = randoms.reduce((a, b) => a + b, 0);
-                const rawAlloc = randoms.map(r => Math.round((r * targetTotal) / sumR));
-
-                // 1. Хронологический проход с точным контролем топлива через getMaxSafeKmForDay
-                const alloc = {};
-                selectedKeys.forEach(k => { alloc[k] = 0; });
-
-                const simWorkdays = {};
-                for (let d = 1; d <= totalDays; d++) {
-                    const dk = toDateStr(year, month, d);
-                    const originalDay = workdays[dk];
-                    simWorkdays[dk] = originalDay
-                        ? { ...originalDay, isWorkday: !!originalDay.isWorkday, tripKm: Number(originalDay.tripKm) || 0 }
-                        : { isWorkday: false, tripKm: 0, trips: [] };
-                }
-
-                let unallocated = targetTotal;
-
-                for (let d = 1; d <= totalDays; d++) {
-                    const k = toDateStr(year, month, d);
-                    if (!selectedKeys.includes(k)) continue;
-
-                    const idx = selectedKeys.indexOf(k);
-                    const desiredKm = rawAlloc[idx] || 0;
-
-                    // Максимально безопасный пробег с учётом ВСЕХ будущих дней и заправок
-                    const safeCapKm = getMaxSafeKmForDay(
-                        simWorkdays,
-                        k,
-                        monthData.refuels,
-                        monthData.fuelStart,
-                        activeNorm,
-                        0.2
-                    );
-
-                    const curBaseKm = Number(workdays[k]?.tripKm) || 0;
-                    // Мягкий потолок первого прохода: не более 200 км общего дневного пробега
-                    const softLimitAddable = Math.max(0, 200 - curBaseKm);
-                    const maxAddable = Math.max(0, Math.min(softLimitAddable, safeCapKm - curBaseKm));
-                    const give = Math.min(desiredKm, maxAddable, unallocated);
-                    alloc[k] = give;
-                    unallocated -= give;
-
-                    // Фиксируем в simWorkdays для последующих дней
-                    simWorkdays[k].isWorkday = true;
-                    simWorkdays[k].tripKm = curBaseKm + give;
-                }
-
-                // 2. Доводка остатка unallocated / невязки delta по ±1 км через getMaxSafeKmForDay
-                let currentSum = Object.values(alloc).reduce((a, b) => a + b, 0);
-                let delta = targetTotal - currentSum;
-
-                // Двухуровневое распределение delta:
-                // Уровень 1: обычный мягкий потолок 200 км/день
-                // Уровень 2 (крайний случай): резервный максимум до 280 км/день
-                let loopSafety = 0;
-                while (delta !== 0 && loopSafety < 10000) {
-                    loopSafety++;
-                    if (delta > 0) {
-                        // 1-й проход: ищем дни, где пробег < 200 км
-                        let eligible = [];
-                        for (const k of selectedKeys) {
-                            const safeCap = getMaxSafeKmForDay(
-                                simWorkdays,
-                                k,
-                                monthData.refuels,
-                                monthData.fuelStart,
-                                activeNorm,
-                                0.2
-                            );
-                            const curBaseKm = Number(workdays[k]?.tripKm) || 0;
-                            const curTotalKm = curBaseKm + (alloc[k] || 0);
-                            if (curTotalKm + 1 <= 200 && curTotalKm + 1 <= safeCap) {
-                                eligible.push(k);
-                            }
-                        }
-
-                        // 2-й проход (крайний случай): если дни < 200 км исчерпаны, разрешаем до 280 км
-                        if (eligible.length === 0) {
-                            for (const k of selectedKeys) {
-                                const safeCap = getMaxSafeKmForDay(
-                                    simWorkdays,
-                                    k,
-                                    monthData.refuels,
-                                    monthData.fuelStart,
-                                    activeNorm,
-                                    0.2
-                                );
-                                const curBaseKm = Number(workdays[k]?.tripKm) || 0;
-                                const curTotalKm = curBaseKm + (alloc[k] || 0);
-                                if (curTotalKm + 1 <= 280 && curTotalKm + 1 <= safeCap) {
-                                    eligible.push(k);
-                                }
-                            }
-                        }
-
-                        if (eligible.length === 0) break; // топливный бак физически исчерпан
-
-                        // Приоритет отдаём дням с меньшим превышением или предпочтительно меньше hi
-                        const preferred = eligible.filter(k => alloc[k] < hi);
-                        const pool = preferred.length > 0 ? preferred : eligible;
-                        const chosen = pool[Math.floor(Math.random() * pool.length)];
-                        alloc[chosen] += 1;
-                        simWorkdays[chosen].tripKm += 1;
-                        delta -= 1;
-                    } else {
-                        const eligible = selectedKeys.filter(k => alloc[k] > 1);
-                        if (eligible.length === 0) break;
-                        const chosen = eligible[Math.floor(Math.random() * eligible.length)];
-                        alloc[chosen] -= 1;
-                        simWorkdays[chosen].tripKm -= 1;
-                        delta += 1;
+                // 1. Динамические границы дня (без жёсткого упирания в 180-190 км при высоком avg)
+                let minDay, maxDay;
+                if (totalKm < N * 10) {
+                    minDay = Math.max(1, Math.floor(avg * 0.5));
+                    maxDay = Math.max(Math.ceil(avg * 1.5), minDay + 2);
+                } else {
+                    minDay = Math.max(10, Math.round(avg * 0.65));
+                    maxDay = Math.max(Math.round(avg * 1.38), minDay + 20);
+                    if (totalKm <= N * 280) {
+                        maxDay = Math.min(280, Math.max(maxDay, minDay + 20));
                     }
                 }
+                if (minDay > Math.floor(avg)) minDay = Math.max(1, Math.floor(avg));
+                if (maxDay < Math.ceil(avg)) maxDay = Math.ceil(avg);
+
+                // 2. Генерация весов [0.68, 1.32] с гарантией разброса ниже и выше 1.0
+                const weights = selectedKeys.map(() => 0.68 + Math.random() * (1.32 - 0.68));
+                if (N >= 2) {
+                    const hasLow = weights.some(w => w <= 0.88);
+                    const hasHigh = weights.some(w => w >= 1.12);
+                    if (!hasLow || !hasHigh) {
+                        const idxLow = Math.floor(Math.random() * N);
+                        let idxHigh = Math.floor(Math.random() * N);
+                        if (idxHigh === idxLow) idxHigh = (idxLow + 1) % N;
+                        weights[idxLow] = 0.68 + Math.random() * 0.16;
+                        weights[idxHigh] = 1.16 + Math.random() * 0.16;
+                    }
+                }
+
+                const sumW = weights.reduce((a, b) => a + b, 0);
+                const kmArr = weights.map(w => {
+                    const raw = Math.round((w * totalKm) / sumW);
+                    return Math.max(minDay, Math.min(maxDay, raw));
+                });
+
+                // 3. Распределение остатка округления (diff) по ±1 км по случайным рабочим дням в пределах [minDay, maxDay]
+                let diff = totalKm - kmArr.reduce((a, b) => a + b, 0);
+                let roundGuard = 0;
+                while (diff !== 0 && roundGuard < 10000) {
+                    roundGuard++;
+                    if (diff > 0) {
+                        const cands = [];
+                        for (let i = 0; i < N; i++) {
+                            if (kmArr[i] < maxDay) cands.push(i);
+                        }
+                        if (cands.length === 0) break;
+                        const pick = cands[Math.floor(Math.random() * cands.length)];
+                        kmArr[pick] += 1;
+                        diff -= 1;
+                    } else {
+                        const cands = [];
+                        for (let i = 0; i < N; i++) {
+                            if (kmArr[i] > minDay) cands.push(i);
+                        }
+                        if (cands.length === 0) break;
+                        const pick = cands[Math.floor(Math.random() * cands.length)];
+                        kmArr[pick] -= 1;
+                        diff += 1;
+                    }
+                }
+
+                // 4. Хронологическая проверка и попарная перебалансировка топлива
+                const refuelMap = {};
+                (monthData.refuels || []).forEach(r => {
+                    if (!r.date) return;
+                    refuelMap[r.date] = (refuelMap[r.date] || 0) + (Number(r.liters) || 0);
+                });
+                const selIndexMap = {};
+                selectedKeys.forEach((k, idx) => { selIndexMap[k] = idx; });
+
+                const simulateFuel = (arr) => {
+                    let fuel = Number(monthData.fuelStart) || 0;
+                    const fuelEndByDay = {};
+                    let firstDeficitDay = null;
+                    for (let d = 1; d <= totalDays; d++) {
+                        const dk = toDateStr(year, month, d);
+                        fuel += refuelMap[dk] || 0;
+                        const sIdx = selIndexMap[dk];
+                        const origDay = workdays[dk];
+                        const baseKm = Number(origDay?.tripKm) || 0;
+                        const isWd = (sIdx !== undefined) || Boolean(origDay?.isWorkday);
+                        const dayKm = (sIdx !== undefined) ? (baseKm + arr[sIdx]) : (isWd ? baseKm : 0);
+                        if (isWd && activeNorm > 0) {
+                            fuel -= (dayKm * activeNorm / 100);
+                        }
+                        fuelEndByDay[dk] = fuel;
+                        if (isWd && fuel < -0.0001 && !firstDeficitDay) {
+                            firstDeficitDay = dk;
+                        }
+                    }
+                    return { fuelEndByDay, firstDeficitDay };
+                };
+
+                if (activeNorm > 0 && N >= 2) {
+                    let fuelGuard = 0;
+                    while (fuelGuard < 1000) {
+                        fuelGuard++;
+                        const sim = simulateFuel(kmArr);
+                        if (!sim.firstDeficitDay) break;
+
+                        const defDk = sim.firstDeficitDay;
+                        const neededKm = Math.max(1, Math.ceil((-sim.fuelEndByDay[defDk]) * 100 / activeNorm));
+
+                        let donors = [];
+                        for (let i = 0; i < N; i++) {
+                            if (selectedKeys[i] <= defDk && kmArr[i] > minDay) donors.push(i);
+                        }
+                        let donorFloor = minDay;
+                        if (donors.length === 0) {
+                            donorFloor = 0;
+                            for (let i = 0; i < N; i++) {
+                                if (selectedKeys[i] <= defDk && kmArr[i] > 0) donors.push(i);
+                            }
+                        }
+
+                        let receivers = [];
+                        let recCeil = maxDay;
+                        for (let j = 0; j < N; j++) {
+                            if (selectedKeys[j] > defDk && kmArr[j] < maxDay) receivers.push(j);
+                        }
+                        if (receivers.length === 0) {
+                            recCeil = Math.max(maxDay, 280);
+                            for (let j = 0; j < N; j++) {
+                                if (selectedKeys[j] > defDk && kmArr[j] < recCeil) receivers.push(j);
+                            }
+                        }
+                        if (receivers.length === 0) {
+                            recCeil = totalKm;
+                            for (let j = 0; j < N; j++) {
+                                if (selectedKeys[j] > defDk) receivers.push(j);
+                            }
+                        }
+
+                        if (donors.length === 0 || receivers.length === 0) break;
+
+                        const postRefuelReceivers = receivers.filter(j => (sim.fuelEndByDay[selectedKeys[j]] || 0) > 0);
+                        const recPool = postRefuelReceivers.length > 0 ? postRefuelReceivers : receivers;
+
+                        const dIdx = donors[Math.floor(Math.random() * donors.length)];
+                        const rIdx = recPool[Math.floor(Math.random() * recPool.length)];
+
+                        const donorMaxGive = kmArr[dIdx] - donorFloor;
+                        const recCap = Math.max(0, recCeil - kmArr[rIdx]);
+                        const rawStep = 5 + Math.floor(Math.random() * 21); // 5..25 км
+                        const step = Math.min(rawStep, Math.max(1, neededKm));
+                        const shift = Math.min(step, donorMaxGive, recCap);
+
+                        if (shift <= 0) break;
+                        kmArr[dIdx] -= shift;
+                        kmArr[rIdx] += shift;
+                    }
+                }
+
+                // 5. Финальный проход против одинаковых дней (anti-flat pass)
+                if (N >= 3 && totalKm >= N * 15) {
+                    const maxDelta = Math.max(8, Math.round(avg * 0.14));
+                    const minSpread = Math.max(10, Math.round(avg * 0.12));
+
+                    for (let iter = 0; iter < 30; iter++) {
+                        const freq = {};
+                        kmArr.forEach(v => { freq[v] = (freq[v] || 0) + 1; });
+
+                        let badIndices = [];
+                        for (let i = 0; i < N; i++) {
+                            const hasAdjDup = (i > 0 && kmArr[i] === kmArr[i - 1]) || (i < N - 1 && kmArr[i] === kmArr[i + 1]);
+                            if (hasAdjDup || freq[kmArr[i]] > 2) {
+                                badIndices.push(i);
+                            }
+                        }
+
+                        const spread = Math.max(...kmArr) - Math.min(...kmArr);
+                        if (badIndices.length === 0 && spread >= minSpread) break;
+
+                        let swapped = false;
+                        for (let attempt = 0; attempt < 15; attempt++) {
+                            const a = badIndices.length > 0
+                                ? badIndices[Math.floor(Math.random() * badIndices.length)]
+                                : Math.floor(Math.random() * N);
+                            let b = Math.floor(Math.random() * N);
+                            if (b === a) b = (a + 1) % N;
+
+                            const delta = 3 + Math.floor(Math.random() * Math.max(1, maxDelta - 2));
+                            const signs = Math.random() < 0.5 ? [1, -1] : [-1, 1];
+
+                            for (const sign of signs) {
+                                const na = kmArr[a] + sign * delta;
+                                const nb = kmArr[b] - sign * delta;
+                                const floorA = kmArr[a] < minDay ? 1 : minDay;
+                                const floorB = kmArr[b] < minDay ? 1 : minDay;
+                                const ceilA = Math.max(maxDay, kmArr[a]);
+                                const ceilB = Math.max(maxDay, kmArr[b]);
+
+                                if (na < floorA || na > ceilA || nb < floorB || nb > ceilB) continue;
+                                if (na === nb) continue;
+
+                                const testArr = [...kmArr];
+                                testArr[a] = na;
+                                testArr[b] = nb;
+                                const check = simulateFuel(testArr);
+                                if (!check.firstDeficitDay) {
+                                    kmArr[a] = na;
+                                    kmArr[b] = nb;
+                                    swapped = true;
+                                    break;
+                                }
+                            }
+                            if (swapped) break;
+                        }
+                        if (!swapped) break;
+                    }
+                }
+
+                const alloc = {};
+                selectedKeys.forEach((k, idx) => {
+                    alloc[k] = kmArr[idx];
+                });
 
                 setDistributionMap(alloc);
             };
@@ -11769,7 +11870,7 @@
                         const clampedDelta = Math.max(-maxDeltaAllowed, Math.min(maxDeltaAllowed, carryDelta));
                         // Двухуровневый потолок targetKmForDay:
                         // Если плановый день уже превышает 200 км (крайний случай распределения) — разрешаем до 280 км, иначе держим в комфортных 190–200 км
-                        const targetLimitMax = plannedDayKm > 200 ? 280 : 190;
+                        const targetLimitMax = plannedDayKm > 200 ? 280 : 200;
                         const targetKmForDay = fitRoutesToMonthlyOdometer
                             ? Math.min(targetLimitMax, Math.max(20, Math.round((plannedDayKm + clampedDelta) * 10) / 10))
                             : plannedDayKm;
@@ -16311,6 +16412,19 @@
       }, []);
 
       // Состояния интерактивной карты диспетчера
+      // Режим открытия Яндекс Карт: 'web_iframe' (встроенная веб-карта, без перехвата приложением) | 'web_tab' (новая вкладка браузера)
+      const [mapOpenMode, setMapOpenMode] = useState(() => {
+        return localStorage.getItem('expert_route_map_open_mode') || 'web_iframe';
+      });
+      useEffect(() => {
+        try {
+          localStorage.setItem('expert_route_map_open_mode', mapOpenMode);
+        } catch (e) {}
+      }, [mapOpenMode]);
+
+      // Состояние встроенного окна просмотра веб-карты (защита от перехвата App Links на планшете)
+      const [webMapModal, setWebMapModal] = useState({ open: false, widgetUrl: '', webUrl: '' });
+
       const [showMapModal, setShowMapModal] = useState(false);
       const [visibleExpertIds, setVisibleExpertIds] = useState(() => {
         return DEFAULT_DISPATCHER_EXPERTS.map(e => e.id);
@@ -17588,18 +17702,18 @@
         ]);
       };
 
-      // Формирование ссылки Яндекс Карт
-      const handleOpenYandexMaps = () => {
+      // Формирование веб-ссылки Яндекс Карт (без deep-link схем, чтобы на планшете открывалась веб-версия)
+      const buildYandexRouteUrls = () => {
         if (points.length === 0) {
           alert('Маршрут пуст. Добавьте или распознайте адреса точек.');
-          return;
+          return null;
         }
 
         // Проверяем валидность адресов
         const validPoints = points.filter(p => p.address && p.address.trim().length > 0);
         if (validPoints.length === 0) {
           alert('Пожалуйста, заполните адреса точек маршрута.');
-          return;
+          return null;
         }
 
         // Автоматическое сохранение маршрута в историю (в режиме Эксперта)
@@ -17607,15 +17721,25 @@
           handleSaveRouteToHistory(true);
         }
 
+        const geoCache = getGeoCache();
+        const formatAddrOrCoords = (addr) => {
+          const clean = String(addr || '').trim();
+          const cached = clean ? geoCache[clean] : null;
+          if (cached && Number.isFinite(Number(cached.lat)) && Number.isFinite(Number(cached.lon))) {
+            return `${Number(cached.lat)},${Number(cached.lon)}`;
+          }
+          return encodeURIComponent(clean);
+        };
+
         const segments = [];
 
         // 1. Точка старта (если не 'none')
         if (startType === 'custom') {
           if (!customStart.trim()) {
             alert('Укажите адрес точки старта или выберите другой вариант старта.');
-            return;
+            return null;
           }
-          segments.push(encodeURIComponent(customStart.trim()));
+          segments.push(formatAddrOrCoords(customStart));
         } else if (startType === 'current' && validPoints.length === 1) {
           // Формат ~lat,lon для маршрута от текущего местоположения до одной точки
           segments.push('');
@@ -17640,7 +17764,7 @@
               return `${lat},${lon}`;
             }
           }
-          return encodeURIComponent(String((p && p.address) || '').trim());
+          return formatAddrOrCoords(p && p.address);
         };
 
         // 2. Промежуточные точки (строго lat,lon или encodeURIComponent(address))
@@ -17651,30 +17775,27 @@
 
         // 3. Возврат в точку старта (только для custom, без висящей тильды для current)
         if (returnToStart && startType === 'custom' && customStart.trim()) {
-          segments.push(encodeURIComponent(customStart.trim()));
+          segments.push(formatAddrOrCoords(customStart));
         }
 
         const pointsStr = segments.join('~');
         const routeQuery = `rtext=${pointsStr}&rtt=auto`;
-        const webUrl = `https://yandex.ru/maps/?${routeQuery}`;
-        const yandexMapsAppUrl = `yandexmaps://maps.yandex.ru/?${routeQuery}`;
+        const webUrl = `https://yandex.ru/maps/?${routeQuery}&mode=routes`;
+        const widgetUrl = `https://yandex.ru/map-widget/v1/?${routeQuery}`;
+        return { webUrl, widgetUrl };
+      };
 
-        const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-        console.log('[YandexRouteURL]', isIOS ? yandexMapsAppUrl : webUrl);
+      const handleOpenYandexMaps = () => {
+        const urls = buildYandexRouteUrls();
+        if (!urls) return;
 
-        if (isIOS) {
-          // На iOS открываем напрямую приложение Яндекс Карт, чтобы Яндекс Навигатор не перехватывал ссылку
-          window.location.href = yandexMapsAppUrl;
+        console.log('[YandexRouteURL]', mapOpenMode, urls.webUrl);
 
-          // Резервный переход на веб-версию, если приложение Яндекс Карт не установлено
-          setTimeout(() => {
-            if (!document.hidden) {
-              window.location.href = webUrl;
-            }
-          }, 1500);
+        if (mapOpenMode === 'web_tab') {
+          window.open(urls.webUrl, '_blank', 'noopener,noreferrer');
         } else {
-          // Для десктопа и Android сохраняем открытие в новой вкладке
-          window.open(webUrl, '_blank');
+          // Встроенная веб-карта в iframe гарантированно не перехватывается нативным приложением на планшете
+          setWebMapModal({ open: true, widgetUrl: urls.widgetUrl, webUrl: urls.webUrl });
         }
       };
 
@@ -18259,6 +18380,42 @@
                   </button>
                 </div>
 
+                {/* Переключатель способа открытия Яндекс Карт */}
+                <div className={`p-3 rounded-xl border mb-3 ${t('bg-[#1E2125] border-gray-700', 'bg-gray-50 border-gray-300', 'bg-pink-100 border-pink-200', 'bg-blue-100 border-blue-200', 'bg-emerald-100 border-emerald-200', 'bg-[#EFEBE9] border-[#D7CCC8]', 'bg-[#F4F5F7] border-gray-200')}`}>
+                  <div className="text-sm font-bold mb-1">Открытие Яндекс Карт</div>
+                  <div className="text-[11px] opacity-70 mb-2">
+                    На планшете «Встроенная веб-карта» открывается прямо в браузере без запуска приложения
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setMapOpenMode('web_iframe')}
+                      className={`min-h-[40px] px-2 py-1.5 rounded-lg text-xs font-bold border transition-all ${
+                        mapOpenMode !== 'web_tab'
+                          ? (theme === 'pastel'
+                              ? 'bg-teal-700 border-teal-700 text-white shadow-sm'
+                              : t('bg-[#FFB300] border-[#FFB300] text-black shadow-sm', 'bg-amber-600 border-amber-600 text-white shadow-sm', 'bg-pink-600 border-pink-600 text-white shadow-sm', 'bg-blue-600 border-blue-600 text-white shadow-sm', 'bg-emerald-600 border-emerald-600 text-white shadow-sm', 'bg-[#6D4C41] border-[#6D4C41] text-white shadow-sm', 'bg-[#C62828] border-[#C62828] text-white shadow-sm'))
+                          : 'border-current/20 opacity-70 hover:opacity-100'
+                      }`}
+                    >
+                      Веб-карта (браузер)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMapOpenMode('web_tab')}
+                      className={`min-h-[40px] px-2 py-1.5 rounded-lg text-xs font-bold border transition-all ${
+                        mapOpenMode === 'web_tab'
+                          ? (theme === 'pastel'
+                              ? 'bg-teal-700 border-teal-700 text-white shadow-sm'
+                              : t('bg-[#FFB300] border-[#FFB300] text-black shadow-sm', 'bg-amber-600 border-amber-600 text-white shadow-sm', 'bg-pink-600 border-pink-600 text-white shadow-sm', 'bg-blue-600 border-blue-600 text-white shadow-sm', 'bg-emerald-600 border-emerald-600 text-white shadow-sm', 'bg-[#6D4C41] border-[#6D4C41] text-white shadow-sm', 'bg-[#C62828] border-[#C62828] text-white shadow-sm'))
+                          : 'border-current/20 opacity-70 hover:opacity-100'
+                      }`}
+                    >
+                      Новая вкладка
+                    </button>
+                  </div>
+                </div>
+
                 {/* Кнопка открытия Истории маршрутов */}
                 <button
                   type="button"
@@ -18340,7 +18497,7 @@
                             'expert_route_role', 'expert_route_points', 'expert_route_dispatcher_experts',
                             'expert_route_active_exp', 'expert_route_start_settings', 'expert_route_start_type',
                             'expert_route_custom_start', 'expert_route_return', 'expert_route_source_mode',
-                            'expert_route_use_ai', 'expert_route_geo_cache_yandex_v3'
+                            'expert_route_use_ai', 'expert_route_geo_cache_yandex_v3', 'expert_route_map_open_mode'
                           ];
                           keysToClear.forEach((k) => {
                             try { localStorage.removeItem(k); } catch (e) {}
@@ -18682,6 +18839,68 @@
                     ЗАКРЫТЬ
                   </button>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* Модальное окно: Встроенная веб-карта Яндекс (без перехвата приложением на планшете) */}
+          {webMapModal.open && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/80 backdrop-blur-sm animate-fade-in"
+              onClick={() => setWebMapModal({ open: false, widgetUrl: '', webUrl: '' })}
+            >
+              <div
+                className={`w-full max-w-5xl h-[92vh] max-h-[900px] flex flex-col rounded-2xl border-2 shadow-2xl overflow-hidden ${t(
+                  'bg-[#1E2125] border-gray-700 text-gray-100',
+                  'bg-white border-slate-300 text-slate-900',
+                  'bg-white border-pink-300 text-pink-950',
+                  'bg-[#10192A] border-[#253652] text-blue-50',
+                  'bg-white border-emerald-300 text-emerald-950',
+                  'bg-[#1F1714] border-[#3E2F2A] text-[#F5EBE6]',
+                  'bg-white border-slate-300 text-slate-900'
+                )}`}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className={`p-3 sm:p-4 border-b flex flex-wrap items-center justify-between gap-2.5 ${t('border-gray-700 bg-[#282B30]', 'border-slate-200 bg-slate-50', 'border-pink-200 bg-pink-50', 'border-[#253652] bg-[#162032]', 'border-emerald-200 bg-emerald-50', 'border-[#3E2F2A] bg-[#241C19]', 'border-slate-200 bg-slate-50')}`}>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-xl flex-shrink-0">🗺️</span>
+                    <div className="min-w-0">
+                      <h3 className="text-sm sm:text-base font-black tracking-wide truncate">
+                        Веб-карта Яндекс
+                      </h3>
+                      <div className="text-[11px] opacity-75 truncate">
+                        Открыто в браузере (без запуска приложения Яндекс Карты)
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => window.open(webMapModal.webUrl, '_blank', 'noopener,noreferrer')}
+                      className="min-h-[44px] px-3 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-sm transition-all"
+                      style={{ backgroundColor: '#FFCC00', color: '#000000' }}
+                    >
+                      <span>🌐</span>
+                      <span>Открыть в новой вкладке (yandex.ru/maps)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWebMapModal({ open: false, widgetUrl: '', webUrl: '' })}
+                      className="min-h-[44px] min-w-[44px] p-2 rounded-xl hover:bg-black/10 text-lg font-bold flex items-center justify-center transition-all"
+                      title="Закрыть карту"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+                <iframe
+                  src={webMapModal.widgetUrl}
+                  title="Веб-карта Яндекс"
+                  className="w-full flex-1 border-0 bg-white"
+                  allowFullScreen
+                  loading="lazy"
+                  referrerPolicy="no-referrer-when-downgrade"
+                />
               </div>
             </div>
           )}
