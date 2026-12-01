@@ -152,7 +152,26 @@ function normalizePhone(phone) {
 }
 
 function normalizePin(pin) {
-  return String(pin || "").replace(/\D/g, "").slice(0, 4);
+  return String(pin === null || pin === undefined ? "" : pin).replace(/\D/g, "").slice(0, 4);
+}
+
+function normalizeStoredPin_(raw) {
+  var digits = String(raw === null || raw === undefined ? "" : raw).replace(/^'/, "").replace(/\D/g, "");
+  if (!digits) return "";
+  if (digits.length <= 4) {
+    return ("0000" + digits).slice(-4);
+  }
+  return digits.slice(0, 4);
+}
+
+function ensurePinTextFormat_(sheet, schema) {
+  try {
+    if (!sheet || !schema) return;
+    var pinIdx = schema.indexOf("pin");
+    if (pinIdx === -1) return;
+    var maxRows = Math.max(2, sheet.getMaxRows());
+    sheet.getRange(2, pinIdx + 1, maxRows - 1, 1).setNumberFormat("@");
+  } catch (e) {}
 }
 
 function normalizeYearMonth(val) {
@@ -185,6 +204,7 @@ function getOrCreateSheet(sheetName) {
     if (schema && schema.length > 0) {
       sheet.getRange(1, 1, 1, schema.length).setValues([schema]);
       sheet.setFrozenRows(1);
+      ensurePinTextFormat_(sheet, schema);
     }
   } else if (!gasCacheGet(GAS_CACHE_SHEETS_READY_KEY)) {
     if (schema && sheet.getLastRow() === 0) {
@@ -205,6 +225,7 @@ function getOrCreateSheet(sheetName) {
         }
       }
     }
+    ensurePinTextFormat_(sheet, schema);
   }
   _memSheetsCache[sheetName] = sheet;
   return sheet;
@@ -278,7 +299,7 @@ function checkUserAuth(phone, pin) {
   var list = getCachedProfilesRows(false);
   for (var i = 0; i < list.length; i++) {
     if (normalizePhone(list[i].userId) === phone) {
-      if (normalizePin(list[i].pin) === pin) {
+      if (normalizeStoredPin_(list[i].pin) === pin) {
         return { ok: true, exists: true, row: list[i] };
       } else {
         return { ok: false, exists: true, error: "wrong_pin", status: "wrong_pin" };
@@ -789,7 +810,7 @@ function handleAuthSetupPin(payload) {
   for (var h = 0; h < headers.length; h++) {
     var col = headers[h];
     if (col === "userId") rowValues.push(phone);
-    else if (col === "pin") rowValues.push(pin);
+    else if (col === "pin") rowValues.push("'" + pin);
     else if (col === "secretWord") rowValues.push(secretWord);
     else if (col === "secretHint") rowValues.push(secretHint);
     else if (col === "fullName") rowValues.push(fullName);
@@ -888,7 +909,7 @@ function handleAuthResetPin(payload) {
       var rowArr = [];
       for (var c = 0; c < headers.length; c++) {
         var h = headers[c];
-        if (h === "pin") rowArr.push(newPin);
+        if (h === "pin") rowArr.push("'" + newPin);
         else if (h === "updatedAt") rowArr.push(now);
         else rowArr.push(list[i][h] !== undefined ? list[i][h] : "");
       }
@@ -1473,7 +1494,7 @@ function handleSaveProfile(payload) {
   for (var h = 0; h < headers.length; h++) {
     var col = headers[h];
     if (col === "userId") rowValues.push(phone);
-    else if (col === "pin") rowValues.push(pin);
+    else if (col === "pin") rowValues.push("'" + pin);
     else if (col === "secretWord") rowValues.push(existingSecretWord);
     else if (col === "secretHint") rowValues.push(existingSecretHint);
     else if (col === "fullName" || col === "position" || col === "organization" ||
@@ -1704,7 +1725,7 @@ function handleRoutesSave(payload) {
     }
   }
 
-  var rowValues = [phone, pin, jsonStr, now];
+  var rowValues = [phone, "'" + pin, jsonStr, now];
   if (foundRowIndex > 0) {
     sheet.getRange(foundRowIndex, 1, 1, 4).setValues([rowValues]);
   } else {
@@ -1781,7 +1802,7 @@ function handleSkladSave(payload) {
   var fullName = String(profileObj.name || "").trim();
   var address = String(profileObj.address || "").trim();
   var jsonStr = JSON.stringify(statePayload);
-  var rowValues = [phone, pin, fullName, address, now, "", "", "", jsonStr];
+  var rowValues = [phone, "'" + pin, fullName, address, now, "", "", "", jsonStr];
 
   if (foundRowIndex > 0) {
     sheet.getRange(foundRowIndex, 1, 1, 9).setValues([rowValues]);
@@ -1835,7 +1856,7 @@ function handleSkladLoad(payload) {
 
   for (var i = 0; i < list.length; i++) {
     if (normalizePhone(list[i].phone) === phone) {
-      if (list[i].pin && normalizePin(list[i].pin) !== pin) {
+      if (list[i].pin && normalizeStoredPin_(list[i].pin) !== pin) {
         return { ok: false, status: "wrong_pin", error: "wrong_pin" };
       }
       var parsed = null;
@@ -1886,7 +1907,7 @@ function handleAdminUsersList(payload) {
     return {
       phone: p,
       userId: p,
-      pin: normalizePin(r.pin),
+      pin: normalizeStoredPin_(r.pin),
       secretWord: r.secretWord || "",
       secretHint: r.secretHint || "",
       fullName: r.fullName || "",
@@ -1930,7 +1951,7 @@ function handleAdminUserDetails(payload) {
       var r = profList[i];
       profileObj = {
         userId: targetPhone,
-        pin: normalizePin(r.pin),
+        pin: normalizeStoredPin_(r.pin),
         secretWord: r.secretWord || "",
         secretHint: r.secretHint || "",
         fullName: r.fullName || "",
@@ -2077,8 +2098,10 @@ function handleAdminUserUpdate(payload) {
     if (col === "userId") {
       rowValues.push(nextPhone);
     } else if (col === "pin") {
-      var nextPin = updates.pin !== undefined ? normalizePin(updates.pin) : normalizePin(foundRow.pin);
-      rowValues.push(nextPin.length === 4 ? nextPin : normalizePin(foundRow.pin));
+      var currentStoredPin = normalizeStoredPin_(foundRow.pin);
+      var nextPin = updates.pin !== undefined ? normalizePin(updates.pin) : currentStoredPin;
+      var finalPin = nextPin.length === 4 ? nextPin : currentStoredPin;
+      rowValues.push(finalPin ? ("'" + finalPin) : "");
     } else if (col === "updatedAt") {
       rowValues.push(now);
     } else if (col === "role") {
